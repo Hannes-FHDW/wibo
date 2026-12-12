@@ -19,6 +19,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace kernel32 {
@@ -102,6 +103,10 @@ DWORD normalizeMaxInstances(DWORD value) {
 	return value;
 }
 
+bool socketPairUnavailable(int error) {
+	return error == ENOSYS || error == EAFNOSUPPORT || error == EPROTONOSUPPORT || error == EOPNOTSUPP;
+}
+
 struct NamedPipeState : ObjectBase {
 	static constexpr ObjectType kType = ObjectType::NamedPipeState;
 
@@ -175,6 +180,7 @@ struct NamedPipeInstance final : FileObject {
 
 	Pin<NamedPipeState> state;
 	int companionFd = -1;
+	int companionWriteFd = -1;
 	DWORD accessMode;
 	DWORD pipeMode;
 	bool clientConnected = false;
@@ -183,8 +189,11 @@ struct NamedPipeInstance final : FileObject {
 	std::mutex connectMutex;
 	std::condition_variable connectCv;
 
-	NamedPipeInstance(int fd, Pin<NamedPipeState> st, int companion, DWORD open, DWORD mode)
-		: FileObject(kType, fd), state(std::move(st)), companionFd(companion), accessMode(open), pipeMode(mode) {
+	NamedPipeInstance(int fd, Pin<NamedPipeState> st, int companion, int serverWrite, int companionWrite, DWORD open,
+					  DWORD mode)
+		: FileObject(kType, fd), state(std::move(st)), companionFd(companion), companionWriteFd(companionWrite),
+		  accessMode(open), pipeMode(mode) {
+		writeFd = serverWrite;
 		if (state) {
 			state->registerInstance(this);
 		}
@@ -192,10 +201,13 @@ struct NamedPipeInstance final : FileObject {
 
 	~NamedPipeInstance() override {
 		int localCompanion = -1;
+		int localCompanionWrite = -1;
 		{
 			std::lock_guard lk(connectMutex);
 			localCompanion = companionFd;
 			companionFd = -1;
+			localCompanionWrite = companionWriteFd;
+			companionWriteFd = -1;
 			kernel32::detail::signalOverlappedEvent(this, pendingOverlapped, STATUS_PIPE_BROKEN, 0);
 			pendingOverlapped = nullptr;
 			connectPending = false;
@@ -203,6 +215,9 @@ struct NamedPipeInstance final : FileObject {
 		}
 		if (localCompanion >= 0) {
 			close(localCompanion);
+		}
+		if (localCompanionWrite >= 0) {
+			close(localCompanionWrite);
 		}
 		if (state) {
 			state->unregisterInstance(this);
@@ -228,13 +243,15 @@ struct NamedPipeInstance final : FileObject {
 		}
 	}
 
-	int takeCompanion() {
+	std::pair<int, int> takeCompanion() {
 		std::lock_guard lk(connectMutex);
 		if (companionFd < 0 || clientConnected) {
-			return -1;
+			return {-1, -1};
 		}
 		int fd = companionFd;
 		companionFd = -1;
+		int writeFd = companionWriteFd;
+		companionWriteFd = -1;
 		clientConnected = true;
 		kernel32::detail::signalOverlappedEvent(this, pendingOverlapped, STATUS_SUCCESS, 0);
 		pendingOverlapped = nullptr;
@@ -242,12 +259,13 @@ struct NamedPipeInstance final : FileObject {
 			connectPending = false;
 			connectCv.notify_all();
 		}
-		return fd;
+		return {fd, writeFd};
 	}
 
-	void restoreCompanion(int fd) {
+	void restoreCompanion(int fd, int writeFd) {
 		std::lock_guard lk(connectMutex);
 		companionFd = fd;
+		companionWriteFd = writeFd;
 		if (fd >= 0) {
 			clientConnected = false;
 		}
@@ -306,7 +324,7 @@ bool tryCreateFileNamedPipeA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwS
 		return true;
 	}
 
-	int clientFd = instancePin->takeCompanion();
+	auto [clientFd, clientWriteFd] = instancePin->takeCompanion();
 	if (clientFd < 0) {
 		setLastError(ERROR_PIPE_BUSY);
 		outHandle = INVALID_HANDLE_VALUE;
@@ -315,15 +333,20 @@ bool tryCreateFileNamedPipeA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwS
 
 	bool inherit = lpSecurityAttributes && lpSecurityAttributes->bInheritHandle;
 	configureInheritability(clientFd, inherit);
+	if (clientWriteFd >= 0) {
+		configureInheritability(clientWriteFd, inherit);
+	}
 
 	auto clientObj = make_pin<FileObject>(clientFd);
 	if (!clientObj) {
-		instancePin->restoreCompanion(clientFd);
+		instancePin->restoreCompanion(clientFd, clientWriteFd);
 		setLastError(ERROR_NOT_ENOUGH_MEMORY);
 		outHandle = INVALID_HANDLE_VALUE;
 		return true;
 	}
+	clientObj->writeFd = clientWriteFd;
 	clientFd = -1;
+	clientWriteFd = -1;
 
 	clientObj->shareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
 	clientObj->overlapped = (dwFlagsAndAttributes & FILE_FLAG_OVERLAPPED) != 0;
@@ -448,6 +471,8 @@ HANDLE WINAPI CreateNamedPipeA(LPCSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode
 
 	int serverFd = -1;
 	int companionFd = -1;
+	int serverWriteFd = -1;
+	int companionWriteFd = -1;
 	auto fail = [&](DWORD err) -> HANDLE {
 		if (serverFd >= 0) {
 			close(serverFd);
@@ -456,6 +481,14 @@ HANDLE WINAPI CreateNamedPipeA(LPCSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode
 		if (companionFd >= 0) {
 			close(companionFd);
 			companionFd = -1;
+		}
+		if (serverWriteFd >= 0) {
+			close(serverWriteFd);
+			serverWriteFd = -1;
+		}
+		if (companionWriteFd >= 0) {
+			close(companionWriteFd);
+			companionWriteFd = -1;
 		}
 		if (instanceReserved && state) {
 			state->releaseInstance();
@@ -469,10 +502,29 @@ HANDLE WINAPI CreateNamedPipeA(LPCSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode
 	if (accessMode == PIPE_ACCESS_DUPLEX) {
 		if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
 			int savedErrno = errno;
-			return fail(wibo::winErrorFromErrno(savedErrno));
+			if (!socketPairUnavailable(savedErrno)) {
+				return fail(wibo::winErrorFromErrno(savedErrno));
+			}
+
+			int clientToServer[2] = {-1, -1};
+			int serverToClient[2] = {-1, -1};
+			if (pipe(clientToServer) != 0) {
+				return fail(wibo::winErrorFromErrno(errno));
+			}
+			if (pipe(serverToClient) != 0) {
+				int pipeErrno = errno;
+				close(clientToServer[0]);
+				close(clientToServer[1]);
+				return fail(wibo::winErrorFromErrno(pipeErrno));
+			}
+			serverFd = clientToServer[0];
+			companionWriteFd = clientToServer[1];
+			companionFd = serverToClient[0];
+			serverWriteFd = serverToClient[1];
+		} else {
+			serverFd = fds[0];
+			companionFd = fds[1];
 		}
-		serverFd = fds[0];
-		companionFd = fds[1];
 	} else {
 		if (pipe(fds) != 0) {
 			int savedErrno = errno;
@@ -501,13 +553,22 @@ HANDLE WINAPI CreateNamedPipeA(LPCSTR lpName, DWORD dwOpenMode, DWORD dwPipeMode
 	if (companionFd >= 0) {
 		configureInheritability(companionFd, inheritHandles);
 	}
+	if (serverWriteFd >= 0) {
+		configureInheritability(serverWriteFd, inheritHandles);
+	}
+	if (companionWriteFd >= 0) {
+		configureInheritability(companionWriteFd, inheritHandles);
+	}
 
-	auto pipeObj = make_pin<NamedPipeInstance>(serverFd, std::move(state), companionFd, accessMode, dwPipeMode);
+	auto pipeObj = make_pin<NamedPipeInstance>(serverFd, std::move(state), companionFd, serverWriteFd,
+											   companionWriteFd, accessMode, dwPipeMode);
 	if (!pipeObj) {
 		return fail(ERROR_NOT_ENOUGH_MEMORY);
 	}
 	serverFd = -1;
 	companionFd = -1;
+	serverWriteFd = -1;
+	companionWriteFd = -1;
 	instanceReserved = false;
 
 	pipeObj->shareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;

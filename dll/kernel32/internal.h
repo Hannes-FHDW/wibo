@@ -14,6 +14,7 @@ namespace kernel32 {
 struct FsObject : ObjectBase {
 	std::mutex m;
 	int fd = -1;
+	int writeFd = -1;
 	std::filesystem::path canonicalPath;
 	uint32_t shareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
 	bool deletePending = false;

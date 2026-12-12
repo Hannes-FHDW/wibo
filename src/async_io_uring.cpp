@@ -18,6 +18,7 @@ struct AsyncRequest {
 	Pin<kernel32::FileObject> file;
 	OVERLAPPED *overlapped = nullptr;
 	bool isPipe = false;
+	int fd = -1;
 	struct iovec vec{};
 };
 
@@ -78,6 +79,7 @@ void IoUringBackend::shutdown() {
 bool IoUringBackend::queueRead(Pin<kernel32::FileObject> file, OVERLAPPED *ov, void *buffer, DWORD length,
 							   const std::optional<off_t> &offset, bool isPipe) {
 	auto *req = new AsyncRequest{AsyncRequest::Kind::Read, std::move(file), ov, isPipe};
+	req->fd = req->file ? req->file->fd : -1;
 	if (!enqueueRequest(req, buffer, length, offset, false)) {
 		delete req;
 		return false;
@@ -88,6 +90,7 @@ bool IoUringBackend::queueRead(Pin<kernel32::FileObject> file, OVERLAPPED *ov, v
 bool IoUringBackend::queueWrite(Pin<kernel32::FileObject> file, OVERLAPPED *ov, const void *buffer, DWORD length,
 								const std::optional<off_t> &offset, bool isPipe) {
 	auto *req = new AsyncRequest{AsyncRequest::Kind::Write, std::move(file), ov, isPipe};
+	req->fd = req->file ? (req->file->writeFd >= 0 ? req->file->writeFd : req->file->fd) : -1;
 	if (!enqueueRequest(req, const_cast<void *>(buffer), length, offset, true)) {
 		delete req;
 		return false;
@@ -122,7 +125,7 @@ bool IoUringBackend::enqueueRequest(AsyncRequest *req, void *buffer, DWORD lengt
 			if (!req->isPipe && offset.has_value()) {
 				fileOffset = *offset;
 			}
-			int fd = req->file ? req->file->fd : -1;
+			int fd = req->fd;
 			if (isWrite) {
 				io_uring_prep_writev(sqe, fd, &req->vec, 1, fileOffset);
 			} else {
