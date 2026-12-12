@@ -23,6 +23,10 @@ kernel32::FsObject::~FsObject() {
 	if (fd >= 0 && closeOnDestroy) {
 		close(fd);
 	}
+	int writeFd = std::exchange(this->writeFd, -1);
+	if (writeFd >= 0 && writeFd != fd && closeOnDestroy) {
+		close(writeFd);
+	}
 	if (deletePending && !canonicalPath.empty()) {
 		if (unlink(canonicalPath.c_str()) != 0) {
 			perror("Failed to delete file on close");
@@ -279,7 +283,7 @@ IOResult write(FileObject *file, const void *buffer, size_t bytesToWrite, const 
 		const uint8_t *in = static_cast<const uint8_t *>(buffer);
 		while (remaining > 0) {
 			size_t chunk = remaining > SSIZE_MAX ? SSIZE_MAX : remaining;
-			ssize_t rc = ::write(file->fd, in + total, chunk);
+			ssize_t rc = ::write(file->writeFd >= 0 ? file->writeFd : file->fd, in + total, chunk);
 			if (rc == -1) {
 				if (errno == EINTR) {
 					continue;

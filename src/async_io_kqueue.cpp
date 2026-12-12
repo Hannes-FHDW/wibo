@@ -34,6 +34,7 @@ struct AsyncRequest {
 
 	Kind kind;
 	Pin<kernel32::FileObject> file;
+	int fd = -1;
 	OVERLAPPED *overlapped = nullptr;
 	std::optional<off_t> offset;
 	bool isPipe = false;
@@ -209,6 +210,7 @@ bool KqueueBackend::queueRead(Pin<kernel32::FileObject> file, OVERLAPPED *ov, vo
 							  const std::optional<off_t> &offset, bool isPipe) {
 	auto req = std::make_unique<AsyncRequest>(AsyncRequest::Kind::Read);
 	req->file = std::move(file);
+	req->fd = req->file ? req->file->fd : -1;
 	req->overlapped = ov;
 	req->offset = offset;
 	req->isPipe = isPipe;
@@ -222,6 +224,7 @@ bool KqueueBackend::queueWrite(Pin<kernel32::FileObject> file, OVERLAPPED *ov, c
 							   const std::optional<off_t> &offset, bool isPipe) {
 	auto req = std::make_unique<AsyncRequest>(AsyncRequest::Kind::Write);
 	req->file = std::move(file);
+	req->fd = req->file ? (req->file->writeFd >= 0 ? req->file->writeFd : req->file->fd) : -1;
 	req->overlapped = ov;
 	req->offset = offset;
 	req->isPipe = isPipe;
@@ -245,7 +248,7 @@ bool KqueueBackend::enqueueRequest(std::unique_ptr<AsyncRequest> req) {
 			return false;
 		}
 		mPending.fetch_add(1, std::memory_order_acq_rel);
-		const int fd = req->file->fd;
+		const int fd = req->fd;
 		auto &statePtr = mFileStates[fd];
 		if (!statePtr) {
 			statePtr = std::make_unique<FileState>(fd);
@@ -666,7 +669,7 @@ ProcessResult KqueueBackend::tryProcessPipeRead(AsyncRequest &req) {
 		result.status = STATUS_INVALID_HANDLE;
 		return result;
 	}
-	const int fd = req.file->fd;
+	const int fd = req.fd;
 	if (req.length == 0) {
 		result.completed = true;
 		result.status = STATUS_SUCCESS;
@@ -722,7 +725,7 @@ ProcessResult KqueueBackend::tryProcessPipeWrite(AsyncRequest &req) {
 		return result;
 	}
 
-	const int fd = req.file->fd;
+	const int fd = req.fd;
 	size_t remaining = req.length - req.progress;
 	const uint8_t *buffer = req.writeBuffer ? req.writeBuffer + req.progress : nullptr;
 
